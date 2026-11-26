@@ -61,6 +61,7 @@ interface ParsedTeamArgs {
   teamName: string;
   displayName?: string;
   allowRepoAwareDagHandoff: boolean;
+  allowLegacyDecomposition?: boolean;
   dagFallbackReason?: string;
   approvedRepositoryContextSummary?: ApprovedRepositoryContextSummary;
   approvedExecution?: ApprovedTeamExecutionBinding;
@@ -851,6 +852,14 @@ export function parseTeamArgs(args: string[], cwd: string = process.cwd()): Pars
   let agentType = 'executor';
   let explicitAgentType = false;
   let explicitWorkerCount = false;
+  let allowLegacyDecomposition = false;
+
+  // Extract --allow-legacy-decomposition flag
+  const legacyFlagIndex = tokens.indexOf('--allow-legacy-decomposition');
+  if (legacyFlagIndex >= 0) {
+    allowLegacyDecomposition = true;
+    tokens.splice(legacyFlagIndex, 1);
+  }
 
   if (tokens[0]?.toLowerCase() === 'ralph') {
     throw new Error('Deprecated usage: `omx team ralph ...` has been removed. Use `omx team ...` or run `omx ralph ...` separately.');
@@ -938,6 +947,7 @@ export function parseTeamArgs(args: string[], cwd: string = process.cwd()): Pars
     teamName,
     displayName: teamName,
     allowRepoAwareDagHandoff,
+    ...(allowLegacyDecomposition ? { allowLegacyDecomposition } : {}),
     ...(dagFallbackReason ? { dagFallbackReason } : {}),
     ...(approvedRepositoryContextSummary ? { approvedRepositoryContextSummary } : {}),
     ...(allowRepoAwareDagHandoff && approvedHint
@@ -1387,13 +1397,18 @@ async function persistTeamShutdownModeState(
 }
 
 
-async function renderStartSummary(runtime: TeamRuntime, staffingPlan?: FollowupStaffingPlan): Promise<void> {
+async function renderStartSummary(runtime: TeamRuntime, staffingPlan?: FollowupStaffingPlan, preflightInfo?: { cwdDisplay: string; decompositionSource: string; fallbackReason: string } | null): Promise<void> {
   console.log(`Team started: ${runtime.teamName}`);
   console.log(`tmux target: ${runtime.sessionName}`);
   console.log(`workers: ${runtime.config.worker_count}`);
   console.log(`agent_type: ${runtime.config.agent_type}`);
   if (runtime.config.workspace_mode) {
     console.log(`workspace_mode: ${runtime.config.workspace_mode}`);
+  }
+  if (preflightInfo) {
+    console.log(`resolved_cwd: ${preflightInfo.cwdDisplay}`);
+    console.log(`decomposition_source: ${preflightInfo.decompositionSource}`);
+    console.log(`fallback_reason: ${preflightInfo.fallbackReason}`);
   }
   if (staffingPlan) {
     console.log(`available_agent_types: ${staffingPlan.rosterSummary}`);
@@ -1418,50 +1433,89 @@ async function renderStartSummary(runtime: TeamRuntime, staffingPlan?: FollowupS
 
 /**
  * Detects if the task prompt references explicit ticket or issue identifiers.
+ * Avoids false positives on UTF-8, SHA-256, ES-2015, HTTP-2, etc.
  * Examples: "TASK-1", "ISSUE-123", "#456", "GH-789", "Beads#999"
  */
 function looksLikeExplicitTicketReferences(task: string): boolean {
-  // Common ticket patterns: TASK-1, ISSUE-123, GH-456, #789, project#123
-  const ticketPatterns = [
-    /\b[A-Z]+-\d+\b/,  // TASK-1, ISSUE-123, GH-456
-    /#\d+\b/,          // #123
-    /\b[A-Za-z]+#\d+\b/, // project#123, Beads#456
+  // Known tracker prefixes to detect ticket patterns more accurately
+  const knownTrackerPrefixes = [
+    'TASK', 'ISSUE', 'BUG', 'FEATURE', 'GH', 'PR', 'MR', 'CI', 'CD',
+    'JIRA', 'BEADS', 'EPIC', 'STORY', 'SPIKE', 'CHORE', 'TEST', 'DOC',
   ];
-  return ticketPatterns.some(pattern => pattern.test(task));
+  
+  // Pattern for known tracker prefixes (e.g., TASK-123, ISSUE-456)
+  const trackerPattern = new RegExp(`\\b(${knownTrackerPrefixes.join('|')})-\\d+\\b`, 'i');
+  
+  // Pattern for common issue reference formats: #123, Beads#999
+  const hashPatterns = [
+    /#\d+\b/,  // GitHub-style: #123
+    /\b[A-Za-z]+#\d+\b/, // Jira-style: PROJ#123, Beads#456
+  ];
+  
+  return trackerPattern.test(task) || hashPatterns.some(pattern => pattern.test(task));
+}
+
+/**
+ * Displays a path with HOME substitution using path-segment check.
+ * Correctly handles HOME unset and avoids partial path matches like /home/bob2 matching /home/bob.
+ */
+function formatPathDisplay(path: string): string {
+  const home = process.env.HOME;
+  if (!home) {
+    return path;
+  }
+  
+  // Check if path starts with home followed by a path separator or equals home exactly
+  if (path === home || path.startsWith(home + '/')) {
+    return `~${path.slice(home.length)}`;
+  }
+  
+  return path;
 }
 
 /**
  * Performs preflight checks before starting a team.
  * Detects if cwd is outside the git repo and task names explicit tickets without DAG handoff.
+ * Returns decomposition info or throws/warns depending on allowLegacyDecomposition flag.
  */
 function performTeamPreflightCheck(
   cwd: string,
   task: string,
   allowDagHandoff: boolean,
-): void {
+  allowLegacyDecomposition: boolean = false,
+): { cwdDisplay: string; decompositionSource: string; fallbackReason: string } | null {
   const gitLayout = findGitLayout(cwd);
   const isInsideRepo = gitLayout !== null;
   const hasExplicitTickets = looksLikeExplicitTicketReferences(task);
 
-  // If CWD is not inside a git repo AND the task names explicit tickets AND DAG handoff is not approved,
-  // this is likely a misconfiguration - fail with a helpful error message
+  // If CWD is not inside a git repo AND the task names explicit tickets AND DAG handoff is not approved
   if (!isInsideRepo && hasExplicitTickets && !allowDagHandoff) {
-    const cwdDisplay = cwd.startsWith(process.env.HOME || '') 
-      ? `~${cwd.slice((process.env.HOME || '').length)}`
-      : cwd;
-    throw new Error(
-      `Team preflight check failed: cannot launch team with explicit tickets from outside a git repository.\n` +
+    const cwdDisplay = formatPathDisplay(cwd);
+    const decompositionSource = 'legacy_text';
+    const fallbackReason = 'dag_handoff_not_approved_for_invocation';
+    
+    const message = 
+      `Team launch: cannot start with explicit tickets from outside a git repository without explicit opt-in.\n` +
       `\nResolved state:\n` +
       `  cwd: ${cwdDisplay} (not a git repository)\n` +
       `  task: ${task}\n` +
-      `  decomposition_source: legacy_text (DAG handoff not approved for invocation)\n` +
+      `  decomposition_source: ${decompositionSource}\n` +
+      `  fallback_reason: ${fallbackReason}\n` +
       `\nThis suggests you intended to work on specific repository tickets, but are running from outside the repo.\n` +
       `\nResolution:\n` +
       `  1. Run omx team from the project directory: cd <project> && omx team ...\n` +
       `  2. Or remove explicit ticket references and use generic task descriptions.\n` +
-      `  3. Or approve a team launch via rally plan if running from an intentional external context.`
-    );
+      `  3. Or allow legacy decomposition: omx team --allow-legacy-decomposition <args>`;
+    
+    if (allowLegacyDecomposition) {
+      console.warn(`[omx] warning: ${message}`);
+      return { cwdDisplay, decompositionSource, fallbackReason };
+    } else {
+      throw new Error(message);
+    }
   }
+  
+  return null;
 }
 
 export function buildLeaderMonitoringHints(teamName: string): string[] {
@@ -1819,7 +1873,7 @@ export async function teamCommand(args: string[], _options: TeamCliOptions = {})
   }
 
   const parsed = parseTeamArgs(teamArgs, cwd);
-  performTeamPreflightCheck(cwd, parsed.task, parsed.allowRepoAwareDagHandoff);
+  const preflightInfo = performTeamPreflightCheck(cwd, parsed.task, parsed.allowRepoAwareDagHandoff, parsed.allowLegacyDecomposition ?? false);
   const executionPlan = buildRepoAwareTeamExecutionPlan({
     task: parsed.task,
     workerCount: parsed.workerCount,
@@ -1861,5 +1915,5 @@ export async function teamCommand(args: string[], _options: TeamCliOptions = {})
   if (executionPlan.overOrchestrationNotice) {
     console.log(`${executionPlan.overOrchestrationNotice.code}: ${executionPlan.overOrchestrationNotice.message}`);
   }
-  await renderStartSummary(runtime, staffingPlan);
+  await renderStartSummary(runtime, staffingPlan, preflightInfo);
 }
