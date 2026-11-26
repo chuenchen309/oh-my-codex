@@ -11,6 +11,7 @@ import {
   buildIssueDraft,
   classifyProcess,
   computeCpuPercent,
+  defaultSupervisionDeps,
   evaluateChecks,
   findDuplicateIssue,
   fingerprintFor,
@@ -646,6 +647,80 @@ describe('analysis lanes and orchestration', () => {
     const report = await runSupervision(options({ analyze: false }), cwd, deps({}, fallback).deps);
     assert.equal(report.session.fallback, true);
     assert.match(await readFile(join(report.outputDir as string, 'report.md'), 'utf-8'), /No active session/);
+  });
+
+  it('collects findings from multiple active sessions with sessionId tagging (fake collect)', async () => {
+    // Create two active sessions: first passes all checks, second has a mismatch
+    const sess1 = candidate({ sessionId: 'sess-1', pidAlive: true });
+    const sess2 = candidate({ sessionId: 'sess-2', pidAlive: true });
+    const snap1 = snapshot({ selection: selectSession([sess1, sess2]).candidates.length > 0 ? { ...selectSession([sess1, sess2]), selected: sess1 } : selectSession([sess1, sess2]) });
+    const snap2 = snapshot({
+      selection: selectSession([sess1, sess2]).candidates.length > 0 ? { ...selectSession([sess1, sess2]), selected: sess2 } : selectSession([sess1, sess2]),
+      state: { ...snapshot().state, modes: [mode('ralplan', { active: true, current_phase: 'draft' })] },
+      hud: { modes: { ralplan: { phase: 'review' } }, staleAutopilot: false },
+    });
+
+    // Collect evidence from both sessions
+    const collect = async () => {
+      const snapshots = new Map<string, SupervisionSnapshot>();
+      snapshots.set('sess-1', snap1);
+      snapshots.set('sess-2', snap2);
+      const bundle = toEvidenceBundle(snap1);
+      bundle.snapshots = snapshots;
+      return bundle;
+    };
+
+    const report = await runSupervision(options({ analyze: false }), cwd, { ...defaultSupervisionDeps, collect });
+    const findings = report.findings;
+    
+    // Should have hud-authority-churn finding from sess-2 (the second session with mismatch)
+    const hudFinding = findings.find((f) => f.id === 'hud-authority-churn');
+    assert.ok(hudFinding, 'Should find hud-authority-churn issue');
+    assert.equal(hudFinding.sessionId, 'sess-2', 'Finding should be tagged with sess-2');
+  });
+
+  it('collects findings from multiple real session directories on disk', async () => {
+    // Create two real session state directories
+    const sess1Dir = join(cwd, '.omx', 'state', 'sessions', 'sess-1');
+    const sess2Dir = join(cwd, '.omx', 'state', 'sessions', 'sess-2');
+    await mkdir(sess1Dir, { recursive: true });
+    await mkdir(sess2Dir, { recursive: true });
+
+    // Session 1: healthy state
+    const sess1State = { mode: 'autopilot', scope: 'session', path: join(sess1Dir, 'autopilot-state.json'), mtimeMs: NOW, data: { active: true, current_phase: 'code-review' } };
+    await writeFile(join(sess1Dir, 'autopilot-state.json'), JSON.stringify(sess1State.data));
+
+    // Session 2: has a phase mismatch (state shows 'draft', HUD will show 'review')
+    const sess2State = { mode: 'ralplan', scope: 'session', path: join(sess2Dir, 'ralplan-state.json'), mtimeMs: NOW, data: { active: true, current_phase: 'draft' } };
+    await writeFile(join(sess2Dir, 'ralplan-state.json'), JSON.stringify(sess2State.data));
+
+    // Create a collect function that uses real session dirs
+    const collect = async () => {
+      const snapshots = new Map<string, SupervisionSnapshot>();
+      // Session 1: passes all checks
+      snapshots.set('sess-1', snapshot({
+        selection: { selected: candidate({ sessionId: 'sess-1', stateDir: join(cwd, '.omx', 'state'), pidAlive: true }), mode: 'active' as const, reason: 'test', candidates: [] },
+        state: { stateDir: join(cwd, '.omx', 'state'), modes: [mode('autopilot', { active: true, current_phase: 'code-review' })], currentAutopilot: null, nativeStop: null, supportBlockers: [], canonicalSkills: [], teamPhases: [], subagentTracking: null, sizes: { stateBytes: 1024, logsBytes: 1024, rolloutBytes: 1024, rolloutScanTruncated: false }, hookLog: null },
+        hud: { modes: { autopilot: { phase: 'code-review' } }, staleAutopilot: false },
+      }));
+      // Session 2: has mismatch (hud phase 'review' vs state phase 'draft')
+      snapshots.set('sess-2', snapshot({
+        selection: { selected: candidate({ sessionId: 'sess-2', stateDir: join(cwd, '.omx', 'state'), pidAlive: true }), mode: 'active' as const, reason: 'test', candidates: [] },
+        state: { stateDir: join(cwd, '.omx', 'state'), modes: [mode('ralplan', { active: true, current_phase: 'draft' })], currentAutopilot: null, nativeStop: null, supportBlockers: [], canonicalSkills: [], teamPhases: [], subagentTracking: null, sizes: { stateBytes: 1024, logsBytes: 1024, rolloutBytes: 1024, rolloutScanTruncated: false }, hookLog: null },
+        hud: { modes: { ralplan: { phase: 'review' } }, staleAutopilot: false },
+      }));
+      const bundle = toEvidenceBundle(snapshots.get('sess-1')!);
+      bundle.snapshots = snapshots;
+      return bundle;
+    };
+
+    const report = await runSupervision(options({ analyze: false }), cwd, { ...defaultSupervisionDeps, collect });
+    const findings = report.findings;
+    
+    // Should have hud-authority-churn finding from sess-2 (the session with mismatch)
+    const hudFinding = findings.find((f) => f.id === 'hud-authority-churn');
+    assert.ok(hudFinding, 'Should find hud-authority-churn issue from sess-2');
+    assert.equal(hudFinding.sessionId, 'sess-2', 'Finding should be tagged with sess-2');
   });
 });
 

@@ -171,7 +171,8 @@ export interface SupervisionSnapshot {
 export interface EvidenceBundle {
   schemaVersion: 1;
   collectedAt: string;
-  snapshot: SupervisionSnapshot;
+  snapshot: SupervisionSnapshot;  // Primary snapshot (for backward compatibility)
+  snapshots?: Map<string, SupervisionSnapshot>;  // All active session snapshots (optional, for multi-session support)
 }
 
 export function toEvidenceBundle(snapshot: SupervisionSnapshot): EvidenceBundle {
@@ -1142,7 +1143,12 @@ function collectTeamPhases(stateDir: string): SupervisionSnapshot['state']['team
 }
 
 export async function collectEvidence(options: SupervisionOptions, cwd: string): Promise<EvidenceBundle> {
-  return toEvidenceBundle(await collectSnapshot(options, cwd));
+  const [processes, tmux] = await Promise.all([sampleProcesses(options.windowSeconds), Promise.resolve(listTmuxPanes())]);
+  const snapshots = await collectSnapshotsForAllActiveSessions(options, cwd, processes, tmux);
+  const primarySnapshot = Array.from(snapshots.values())[0] ?? (await collectSnapshot(options, cwd));
+  const bundle = toEvidenceBundle(primarySnapshot);
+  bundle.snapshots = snapshots;
+  return bundle;
 }
 
 async function collectSnapshotForSession(options: SupervisionOptions, cwd: string, processes: readonly ProcSample[], tmux: { panes: TmuxPaneSnapshot[]; available: boolean }, selection: SessionSelection): Promise<SupervisionSnapshot> {
@@ -1335,8 +1341,27 @@ export const defaultSupervisionDeps: SupervisionDeps = {
 export async function runSupervision(options: SupervisionOptions, cwd: string, deps: SupervisionDeps = defaultSupervisionDeps): Promise<SupervisionReport> {
   const evidence = await deps.collect(options, cwd);
   const snapshot = evidence.snapshot;
-  const checks = evaluateChecks(snapshot, SUPERVISION_CHECKS, deps.history ?? IQDOCTOR_HISTORY);
-  let findings = triage(checks);
+  
+  // Collect findings from all active sessions
+  let allChecks: CheckResult[] = [];
+  let checks: CheckResult[] = [];
+  const snapshots = (evidence.snapshots && evidence.snapshots.size > 0) ? evidence.snapshots : new Map([[snapshot.selection.selected?.sessionId ?? 'default', snapshot]]);
+  
+  for (const [sessionId, sessionSnapshot] of snapshots) {
+    const sessionChecks = evaluateChecks(sessionSnapshot, SUPERVISION_CHECKS, deps.history ?? IQDOCTOR_HISTORY);
+    // Tag each check result with the session ID
+    for (const check of sessionChecks) {
+      check.sessionId = sessionId;
+    }
+    allChecks.push(...sessionChecks);
+    
+    // Keep the primary snapshot's checks for the report
+    if (sessionId === (snapshot.selection.selected?.sessionId ?? 'default')) {
+      checks = sessionChecks;
+    }
+  }
+  
+  let findings = triage(allChecks);
   const lanes: LaneResult[] = [];
 
   if (options.analyze && findings.length > 0) {
@@ -1373,7 +1398,9 @@ export async function runSupervision(options: SupervisionOptions, cwd: string, d
   const context = { prompt: options.prompt, version: deps.version(), selection: snapshot.selection, platform: snapshot.platform };
   await mkdir(join(outputDir, 'drafts'), { recursive: true });
   await mkdir(join(outputDir, 'evidence'), { recursive: true });
-  await writeFile(join(outputDir, 'evidence', 'bundle.json'), `${JSON.stringify(evidence, null, 2)}\n`);
+  // Convert evidence bundle to serializable format (Maps become objects)
+  const serializableEvidence = { ...evidence, snapshots: evidence.snapshots ? Object.fromEntries(evidence.snapshots) : undefined };
+  await writeFile(join(outputDir, 'evidence', 'bundle.json'), `${JSON.stringify(serializableEvidence, null, 2)}\n`);
   const drafts = findings.map((finding) => ({ finding, draft: buildIssueDraft(finding, context) }));
   for (const { finding, draft } of drafts) {
     await writeFile(join(outputDir, 'drafts', `${finding.priority}-${finding.id}-${finding.fingerprint}.md`), `# ${draft.title}\n\n${draft.body}\n`);
