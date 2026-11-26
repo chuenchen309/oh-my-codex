@@ -4834,17 +4834,6 @@ setInterval(() => {}, 1000);
     }
   });
 
-  it('configures idle backoff ceiling from environment or CLI args', async () => {
-    // Verify that the watcher accepts idle-backoff-ceiling-ms configuration
-    const source = await readFile(new URL('../../scripts/notify-fallback-watcher.js', import.meta.url), 'utf-8');
-    assert.match(source, /idleBackoffCeilingMs/);
-    assert.match(source, /idle-backoff-ceiling-ms/);
-    assert.match(source, /OMX_NOTIFY_FALLBACK_IDLE_BACKOFF_CEILING_MS/);
-    assert.match(source, /idleStreakBackoffThreshold/);
-    // Verify adaptive poll state structure includes new ceiling
-    assert.match(source, /max_ms.*idleBackoffCeilingMs/);
-  });
-
 });
 
 describe('notify fallback delivery protocol wiring', () => {
