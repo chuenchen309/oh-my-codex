@@ -429,10 +429,12 @@ let adaptivePollState: AdaptivePollState = {
 };
 
 // Cache for active team state to avoid expensive re-reads when idle.
-// The cache is invalidated when activity is detected or after a timeout.
+// The cache is invalidated when activity is detected, after a timeout, or when
+// the team-state.json file is modified on disk.
 interface CachedActiveTeamState {
   result: ActiveTeamResult;
   cachedAtMs: number;
+  teamStateMtimeMs: number; // Track team-state.json mtime to detect file changes
 }
 let cachedActiveTeamState: CachedActiveTeamState | null = null;
 const activeTeamCacheTtlMs = 5000; // Cache for 5 seconds during idle
@@ -709,13 +711,51 @@ async function resolveActiveRalphState(): Promise<ActiveModeResult> {
 async function resolveActiveTeamStateWithCache(now = Date.now()): Promise<ActiveTeamResult> {
   // Invalidate cache if activity was detected or cache has expired
   if (cachedActiveTeamState && (now - cachedActiveTeamState.cachedAtMs) < activeTeamCacheTtlMs) {
-    return cachedActiveTeamState.result;
+    // Also check if team-state.json has been modified on disk
+    // This ensures we detect changes even within the cache TTL
+    const teamStatePath = join(stateDir, 'team-state.json');
+    const sessionState = await readSessionState(cwd).catch(() => null);
+    const sessionId = sessionState?.session_id ? normalizeValidSessionId(sessionState.session_id) : '';
+    const sessionTeamStatePath = sessionId ? join(stateDir, 'sessions', sessionId, 'team-state.json') : '';
+    
+    // Check both possible locations for team-state.json
+    for (const path of [teamStatePath, sessionTeamStatePath]) {
+      if (!path) continue;
+      const fileStat = await stat(path).catch(() => null);
+      if (fileStat && fileStat.mtimeMs !== cachedActiveTeamState.teamStateMtimeMs) {
+        // File has been modified, invalidate cache
+        cachedActiveTeamState = null;
+        break;
+      }
+    }
+    
+    if (cachedActiveTeamState) {
+      return cachedActiveTeamState.result;
+    }
   }
   cachedActiveTeamState = null;
 
   // Perform the expensive team state resolution
   const result = await resolveActiveTeamStateUncached();
-  cachedActiveTeamState = { result, cachedAtMs: now };
+  
+  // Record the mtime of team-state.json files for future cache invalidation checks
+  let teamStateMtimeMs = 0;
+  const teamStatePath = join(stateDir, 'team-state.json');
+  const sessionState = await readSessionState(cwd).catch(() => null);
+  const sessionId = sessionState?.session_id ? normalizeValidSessionId(sessionState.session_id) : '';
+  const sessionTeamStatePath = sessionId ? join(stateDir, 'sessions', sessionId, 'team-state.json') : '';
+  
+  // Use the mtime of whichever file exists and was used in the lookup
+  for (const path of [sessionTeamStatePath, teamStatePath]) {
+    if (!path) continue;
+    const fileStat = await stat(path).catch(() => null);
+    if (fileStat) {
+      teamStateMtimeMs = Math.max(teamStateMtimeMs, fileStat.mtimeMs);
+      break; // Use the first one we find
+    }
+  }
+  
+  cachedActiveTeamState = { result, cachedAtMs: now, teamStateMtimeMs };
   return result;
 }
 
