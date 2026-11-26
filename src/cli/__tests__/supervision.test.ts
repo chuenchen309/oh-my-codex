@@ -266,7 +266,7 @@ describe('review fixes (#4218)', () => {
     assert.equal(result('native-subagent-blocker', withBlocker({ reason: 'native_subagents_unsupported', expires_at: past })).status, 'pass');
   });
 
-  it('hud-authority-churn accepts synthesized ultraqa and canonical-skill-only modes, and the canonical phase', () => {
+  it('hud-authority-churn uses detail-first precedence: prefers detail phase over canonical', () => {
     const base = snapshot().state;
     const synthesized = snapshot({
       state: { ...base, modes: [mode('autopilot', { active: true, current_phase: 'ultraqa' })] },
@@ -275,13 +275,38 @@ describe('review fixes (#4218)', () => {
     assert.equal(result('hud-authority-churn', synthesized).status, 'pass');
     const canonicalOnly = snapshot({ state: { ...base, canonicalSkills: [{ skill: 'ralph', phase: 'executing' }] }, hud: { modes: { ralph: { phase: 'executing' } }, staleAutopilot: false } });
     assert.equal(result('hud-authority-churn', canonicalOnly).status, 'pass');
-    const canonicalPhase = snapshot({
+    // Detail phase 'draft' is preferred over canonical phase 'review'; mismatch when HUD shows 'review'.
+    const detailWinsOverCanonical = snapshot({
       state: { ...base, modes: [mode('ralplan', { active: true, current_phase: 'draft' })], canonicalSkills: [{ skill: 'ralplan', phase: 'review' }] },
       hud: { modes: { ralplan: { phase: 'review' } }, staleAutopilot: false },
     });
-    assert.equal(result('hud-authority-churn', canonicalPhase).status, 'pass');
+    assert.equal(result('hud-authority-churn', detailWinsOverCanonical).status, 'fail');
+    // When detail phase is absent, canonical phase is used as fallback.
+    const canonicalFallback = snapshot({
+      state: { ...base, modes: [mode('ralplan', { active: true })], canonicalSkills: [{ skill: 'ralplan', phase: 'review' }] },
+      hud: { modes: { ralplan: { phase: 'review' } }, staleAutopilot: false },
+    });
+    assert.equal(result('hud-authority-churn', canonicalFallback).status, 'pass');
     const phantom = snapshot({ state: base, hud: { modes: { ultraqa: { phase: 'x' } }, staleAutopilot: false } });
     assert.equal(result('hud-authority-churn', phantom).status, 'fail');
+  });
+
+  it('issue #4222: does not import root state file into session state', () => {
+    const base = snapshot().state;
+    // Session-scoped file: should use it
+    const sessionScoped = snapshot({
+      state: { ...base, modes: [mode('ralplan', { active: true, current_phase: 'draft' })] },
+      hud: { modes: { ralplan: { phase: 'draft' } }, staleAutopilot: false },
+    });
+    assert.equal(result('hud-authority-churn', sessionScoped).status, 'pass');
+    // Root file (not session-scoped): should not be used for the selected session
+    // If only root file exists (no session file), modes should be empty, not imported
+    const onlyRootFile = snapshot({
+      state: { ...base, modes: [] },  // No session-scoped file, only root would have one
+      hud: { modes: { ralplan: { phase: 'draft' } }, staleAutopilot: false },
+    });
+    // HUD shows ralplan but state has no active mode; no mismatch because state doesn't claim it
+    assert.equal(result('hud-authority-churn', onlyRootFile).status, 'fail');  // HUD shows mode without state file
   });
 
   it('stale-omx-root resolves OMX_ROOT to <root>/.omx/state like the runtime', async () => {

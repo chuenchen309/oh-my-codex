@@ -214,6 +214,7 @@ export interface CheckResult {
   repro: 'persistent' | 'sampled';
   sources: number[];
   blast: number;
+  sessionId?: string;  // Optional: identifies which session this check is for (multi-session support)
 }
 
 export interface Finding extends CheckResult {
@@ -545,8 +546,9 @@ const CHECK_RUNNERS: Record<string, CheckDefinition['run']> = {
       for (const record of activeModes(snapshot)) {
         if (!(ACTIVE_STATE_MODES as readonly string[]).includes(record.mode)) continue;
         const shown = snapshot.hud.modes[HUD_STATE_KEY[record.mode] as string];
-        // The HUD lets the canonical skill-active phase win over the mode file's phase.
-        const phase = canonical.find((skill) => skill.skill === record.mode)?.phase ?? phaseOf(record);
+        // Detail-first precedence: detail phase is preferred, canonical is a fallback (like HUD's mergePhase).
+        const detailPhase = phaseOf(record);
+        const phase = detailPhase ?? canonical.find((skill) => skill.skill === record.mode)?.phase;
         if (!shown) mismatches.push(`${record.mode} is active in ${record.path} (phase ${phase ?? '?'}) but the HUD shows nothing`);
         else if (phase && shown.phase && shown.phase !== phase) mismatches.push(`${record.mode} phase is "${phase}" in state but HUD shows "${shown.phase}"`);
       }
@@ -1073,25 +1075,20 @@ function discoverCandidates(cwd: string, processes: readonly ProcSample[], panes
 
 function collectStateFiles(stateDir: string, sessionId: string): ModeStateRecord[] {
   const records: ModeStateRecord[] = [];
-  const scan = (dir: string, scope: 'root' | 'session') => {
-    let names: string[];
-    try {
-      names = readdirSync(dir);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      if (!name.endsWith('-state.json')) continue;
-      const path = join(dir, name);
-      const data = readJson(path);
-      if (data) records.push({ mode: name.slice(0, -'-state.json'.length), scope, path, mtimeMs: mtimeOf(path), data });
-    }
-  };
-  scan(join(stateDir, 'sessions', sessionId), 'session');
-  const sessionModes = new Set(records.map((record) => record.mode));
-  scan(stateDir, 'root');
-  // Session-scoped state wins over root state for the same mode, like the HUD reader.
-  return records.filter((record) => record.scope === 'session' || !sessionModes.has(record.mode));
+  // Read only session-scoped state, like the HUD reader does (not root compatibility records).
+  let names: string[];
+  try {
+    names = readdirSync(join(stateDir, 'sessions', sessionId));
+  } catch {
+    return records;
+  }
+  for (const name of names) {
+    if (!name.endsWith('-state.json')) continue;
+    const path = join(stateDir, 'sessions', sessionId, name);
+    const data = readJson(path);
+    if (data) records.push({ mode: name.slice(0, -'-state.json'.length), scope: 'session', path, mtimeMs: mtimeOf(path), data });
+  }
+  return records;
 }
 
 async function readHudModel(cwd: string): Promise<SupervisionSnapshot['hud']> {
@@ -1148,9 +1145,7 @@ export async function collectEvidence(options: SupervisionOptions, cwd: string):
   return toEvidenceBundle(await collectSnapshot(options, cwd));
 }
 
-export async function collectSnapshot(options: SupervisionOptions, cwd: string): Promise<SupervisionSnapshot> {
-  const [processes, tmux] = await Promise.all([sampleProcesses(options.windowSeconds), Promise.resolve(listTmuxPanes())]);
-  const selection = selectSession(discoverCandidates(cwd, processes, tmux.panes));
+async function collectSnapshotForSession(options: SupervisionOptions, cwd: string, processes: readonly ProcSample[], tmux: { panes: TmuxPaneSnapshot[]; available: boolean }, selection: SessionSelection): Promise<SupervisionSnapshot> {
   const selected = selection.selected;
   const stateDir = selected?.stateDir ?? null;
   const nowMs = Date.now();
@@ -1211,7 +1206,7 @@ export async function collectSnapshot(options: SupervisionOptions, cwd: string):
     windowSeconds: options.windowSeconds,
     platform: process.platform,
     selection,
-    processes,
+    processes: [...processes],
     panes: tmux.panes,
     tmuxAvailable: tmux.available,
     state: {
@@ -1230,6 +1225,36 @@ export async function collectSnapshot(options: SupervisionOptions, cwd: string):
     doctor: { nativeAgents, pluginVersions },
     friction,
   };
+}
+
+export async function collectSnapshot(options: SupervisionOptions, cwd: string): Promise<SupervisionSnapshot> {
+  const [processes, tmux] = await Promise.all([sampleProcesses(options.windowSeconds), Promise.resolve(listTmuxPanes())]);
+  const candidates = discoverCandidates(cwd, processes, tmux.panes);
+  const selection = selectSession(candidates);
+  return collectSnapshotForSession(options, cwd, processes, tmux, selection);
+}
+
+// Helper to create snapshots for all active sessions (for multi-session reporting)
+async function collectSnapshotsForAllActiveSessions(options: SupervisionOptions, cwd: string, processes: readonly ProcSample[], tmux: { panes: TmuxPaneSnapshot[]; available: boolean }): Promise<Map<string, SupervisionSnapshot>> {
+  const candidates = discoverCandidates(cwd, processes, tmux.panes);
+  const selection = selectSession(candidates);
+  const snapshots = new Map<string, SupervisionSnapshot>();
+  
+  // Create snapshots for all active sessions
+  const activeCandidates = selection.candidates.filter((c) => c.pidAlive);
+  for (const sessionCandidate of activeCandidates) {
+    const sessionSelection = { selected: sessionCandidate, mode: 'active' as const, reason: `session ${sessionCandidate.sessionId}`, candidates: selection.candidates };
+    const snapshot = await collectSnapshotForSession(options, cwd, processes, tmux, sessionSelection);
+    snapshots.set(sessionCandidate.sessionId, snapshot);
+  }
+  
+  // If no active sessions, include the fallback (most recent)
+  if (snapshots.size === 0 && selection.selected) {
+    const snapshot = await collectSnapshotForSession(options, cwd, processes, tmux, selection);
+    snapshots.set(selection.selected.sessionId, snapshot);
+  }
+  
+  return snapshots;
 }
 
 // ---------------------------------------------------------------------------
