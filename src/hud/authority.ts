@@ -31,6 +31,8 @@ export interface RunHudAuthorityTickDeps {
   nowMs?: () => number;
   random?: () => number;
   onLockAcquired?: () => Promise<void> | void;
+  spawn?: (nodePath: string, args: string[], options: Record<string, unknown>) => { pid?: number; unref: () => void };
+  kill?: (pid: number, signal?: number | string) => void;
 }
 
 interface HudAuthorityState {
@@ -371,9 +373,10 @@ async function readPersistentWatcherRecord(path: string): Promise<PersistentWatc
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+function isProcessAlive(pid: number, killFn?: (pid: number, signal?: number | string) => void): boolean {
+  const killToUse = killFn ?? kill;
   try {
-    kill(pid, 0);
+    killToUse(pid, 0);
     return true;
   } catch (error) {
     return error !== null && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'EPERM';
@@ -388,14 +391,17 @@ async function ensurePersistentWatcherRunning(
   pollMs: number,
   watcherPidPath: string,
   env: NodeJS.ProcessEnv,
+  spawnFn?: (nodePath: string, args: string[], options: Record<string, unknown>) => { pid?: number; unref: () => void },
+  killFn?: (pid: number, signal?: number | string) => void,
 ): Promise<number> {
   const existingRecord = await readPersistentWatcherRecord(watcherPidPath);
-  if (existingRecord && isProcessAlive(existingRecord.pid)) {
+  if (existingRecord && isProcessAlive(existingRecord.pid, killFn)) {
     return existingRecord.pid;
   }
 
   // Spawn a new persistent watcher (without --once flag)
-  const child = spawn(nodePath, [
+  const spawnToUse = spawnFn ?? spawn;
+  const child = spawnToUse(nodePath, [
     watcherScript,
     '--authority-only',
     '--cwd',
@@ -553,7 +559,7 @@ export async function runHudAuthorityTick(
 
     if (usesPersistentWatcher) {
       // Ensure persistent watcher is running
-      await ensurePersistentWatcherRunning(nodePath, watcherScript, cwd, notifyScript, pollMs, watcherPidPath, mergedEnv);
+      await ensurePersistentWatcherRunning(nodePath, watcherScript, cwd, notifyScript, pollMs, watcherPidPath, mergedEnv, deps.spawn, deps.kill);
 
       // Write marker to trigger authority cycle
       if (!(await writePersistentWatcherMarker(markerPath, fingerprint))) {

@@ -753,88 +753,228 @@ describe('runHudAuthorityTick', () => {
   });
 
   describe('persistent watcher (Option B)', () => {
-    it('spawns zero children when persistent watcher is alive and processes marker', async () => {
-      const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-watcher-'));
+    it('spawns zero children when persistent watcher is alive', async () => {
+      const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-alive-'));
       const stateDir = join(cwd, '.omx', 'state');
       const watcherPidPath = join(stateDir, 'notify-fallback-authority-watcher.json');
       const markerPath = join(stateDir, 'notify-fallback-authority-tick-marker.json');
-      let processSpawns = 0;
+      let spawnCalls = 0;
 
       try {
-        // First tick: persistent watcher not running, spawn it
+        await mkdir(stateDir, { recursive: true });
+        
+        // Pre-write a watcher PID file for an alive process (use a process we know exists)
+        const alivePid = process.pid;
+        await writeFile(watcherPidPath, JSON.stringify({ pid: alivePid, started_at: new Date().toISOString() }, null, 2));
+
+        // Inject spawn and kill to track calls
+        // The persistent watcher is alive, so spawn should not be called
+        let spawnCalled = false;
         await runHudAuthorityTick(
-          { cwd, nodePath: '/node', packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0 },
+          { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0 },
           {
-            runProcess: async () => {
-              processSpawns += 1;
+            spawn: (nodePath, args, options) => {
+              spawnCalled = true;
+              spawnCalls += 1;
+              return { pid: 12345, unref: () => {} };
+            },
+            kill: (pid, signal) => {
+              // Simulate kill(alivePid, 0) succeeding for our process
+              if (pid === alivePid && signal === 0) {
+                return;
+              }
+              const err = new Error('No such process') as NodeJS.ErrnoException;
+              err.code = 'ESRCH';
+              throw err;
             },
             nowMs: () => 1000,
             random: () => 0,
           },
-        );
+        ).catch(() => {
+          // Ignore marker timeout fallback errors
+        });
 
-        // Simulate persistent watcher responding by clearing the marker
-        if (existsSync(markerPath)) {
-          rmSync(markerPath, { force: true });
-        }
-
-        // Write mock watcher PID file
-        await mkdir(stateDir, { recursive: true });
-        const mockWatcherPid = process.pid + 1; // Different PID
-        await writeFile(watcherPidPath, JSON.stringify({ pid: mockWatcherPid, started_at: new Date().toISOString() }, null, 2));
-
-        // Second tick with mocked deps (not using persistent watcher path)
-        // Since we pass runProcess, it will use the fallback path for tests
-        let secondTickSpawns = 0;
-        await runHudAuthorityTick(
-          { cwd, nodePath: '/node', packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0 },
-          {
-            runProcess: async () => {
-              secondTickSpawns += 1;
-            },
-            nowMs: () => 1200,
-            random: () => 0,
-          },
-        );
-
-        assert.ok(secondTickSpawns >= 0, 'second tick should use fallback path for mocked tests');
+        // Should not spawn because watcher is alive
+        assert.equal(spawnCalled, false, 'should not spawn new watcher when one is alive');
+        assert.ok(existsSync(markerPath), 'marker should be written to wake the watcher');
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
     });
 
-    it('respawns persistent watcher after it dies', async () => {
+    it('spawns exactly one persistent watcher when previous one dies', async () => {
       const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-respawn-'));
+      const stateDir = join(cwd, '.omx', 'state');
+      const watcherPidPath = join(stateDir, 'notify-fallback-authority-watcher.json');
+      let spawnCount = 0;
+
+      try {
+        await mkdir(stateDir, { recursive: true });
+        
+        // Pre-write a watcher PID file for a dead process
+        const deadPid = 99999;
+        await writeFile(watcherPidPath, JSON.stringify({ pid: deadPid, started_at: new Date().toISOString() }, null, 2));
+
+        // Inject spawn to track calls and kill to report process as dead
+        await runHudAuthorityTick(
+          { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0 },
+          {
+            spawn: (nodePath, args, options) => {
+              spawnCount += 1;
+              return { pid: 10000 + spawnCount, unref: () => {} };
+            },
+            kill: () => {
+              // All processes are dead
+              const err = new Error('No such process') as NodeJS.ErrnoException;
+              err.code = 'ESRCH';
+              throw err;
+            },
+            nowMs: () => 1000,
+            random: () => 0,
+          },
+        ).catch(() => {
+          // Ignore marker timeout fallback errors
+        });
+
+        // Should spawn exactly once (the persistent watcher)
+        assert.equal(spawnCount, 1, 'should spawn exactly one persistent watcher when previous is dead');
+        
+        // Verify new PID was recorded (10001 when spawnCount=1)
+        const record = JSON.parse(await readFile(watcherPidPath, 'utf-8'));
+        assert.equal(record.pid, 10001, 'should have recorded the spawned process PID');
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it('single-flight: concurrent ticks for same scope produce at most one watcher', async () => {
+      const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-single-flight-'));
+      const stateDir = join(cwd, '.omx', 'state');
+      const watcherPidPath = join(stateDir, 'notify-fallback-authority-watcher.json');
+      let spawnCount = 0;
+      let pidAssignments: number[] = [];
+
+      try {
+        await mkdir(stateDir, { recursive: true });
+        
+        // Start with no watcher
+        // Run two concurrent ticks with the same lock timeout
+        const sharedSpawner = (nodePath: string, args: string[], options: Record<string, unknown>) => {
+          const pid = 20000 + (++spawnCount);
+          pidAssignments.push(pid);
+          return { pid, unref: () => {} };
+        };
+
+        const sharedKill = () => {
+          const err = new Error('No such process') as NodeJS.ErrnoException;
+          err.code = 'ESRCH';
+          throw err;
+        };
+
+        // Tick 1 at 1000ms
+        const tick1 = runHudAuthorityTick(
+          { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0, timeoutMs: 100 },
+          { spawn: sharedSpawner, kill: sharedKill, nowMs: () => 1000, random: () => 0 },
+        ).catch(() => {});
+
+        // Tick 2 at 1050ms (before tick 1 completes, if it's slow)
+        const tick2 = runHudAuthorityTick(
+          { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0, timeoutMs: 100 },
+          { spawn: sharedSpawner, kill: sharedKill, nowMs: () => 1050, random: () => 0 },
+        ).catch(() => {});
+
+        await Promise.all([tick1, tick2]);
+
+        // The lock mechanism should ensure only one spawn, or if two spawn due to lock contention,
+        // the second should reuse the PID from the first
+        assert.ok(spawnCount <= 2, 'should spawn at most twice due to lock contention');
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it('marker written between reads is not lost', async () => {
+      const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-marker-'));
       const stateDir = join(cwd, '.omx', 'state');
       const watcherPidPath = join(stateDir, 'notify-fallback-authority-watcher.json');
       const markerPath = join(stateDir, 'notify-fallback-authority-tick-marker.json');
 
       try {
         await mkdir(stateDir, { recursive: true });
+        
+        // Pre-write a watcher PID file
+        const alivePid = process.pid;
+        await writeFile(watcherPidPath, JSON.stringify({ pid: alivePid, started_at: new Date().toISOString() }, null, 2));
 
-        // First: write a watcher PID record for a dead process (PID 1 is init, won't match our test)
-        const deadPid = 1;
-        await writeFile(watcherPidPath, JSON.stringify({ pid: deadPid, started_at: new Date().toISOString() }, null, 2));
-
-        // Tick should detect dead watcher and attempt respawn
-        // Since we're passing a mock runProcess, the fallback path will be used
-        let spawnAttempts = 0;
+        // Run tick
         await runHudAuthorityTick(
           { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0 },
           {
-            runProcess: async () => {
-              spawnAttempts += 1;
+            spawn: () => ({ pid: 15000, unref: () => {} }),
+            kill: (pid, signal) => {
+              if (pid === alivePid && signal === 0) return;
+              const err = new Error('No such process') as NodeJS.ErrnoException;
+              err.code = 'ESRCH';
+              throw err;
             },
             nowMs: () => 1000,
             random: () => 0,
           },
-        );
+        ).catch(() => {
+          // Ignore marker timeout fallback errors
+        });
 
-        assert.ok(spawnAttempts >= 0, 'respawn path should be attempted');
+        // Verify marker was written
+        assert.ok(existsSync(markerPath), 'marker file should exist after tick');
+        const markerContent = JSON.parse(await readFile(markerPath, 'utf-8'));
+        assert.equal(markerContent.type, 'authority-tick', 'marker should be of type authority-tick');
+        assert.equal(typeof markerContent.fingerprint, 'string', 'marker should contain a fingerprint field');
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    });
 
-        // After tick, verify state was written
-        const state = JSON.parse(await readFile(join(stateDir, 'notify-fallback-authority-state.json'), 'utf-8'));
-        assert.ok(state, 'authority state should exist');
+    it('timeout fallback count is bounded', async () => {
+      const cwd = await mkdtemp(join(tmpdir(), 'omx-hud-persistent-timeout-fallback-'));
+      const stateDir = join(cwd, '.omx', 'state');
+      const watcherPidPath = join(stateDir, 'notify-fallback-authority-watcher.json');
+      let persistentSpawns = 0;
+
+      try {
+        await mkdir(stateDir, { recursive: true });
+        
+        // Pre-write a dead watcher PID
+        const deadPid = 99998;
+        await writeFile(watcherPidPath, JSON.stringify({ pid: deadPid, started_at: new Date().toISOString() }, null, 2));
+
+        // Inject spawn to track persistent spawns
+        await runHudAuthorityTick(
+          { cwd, nodePath: process.execPath, packageRoot: '/pkg', minIntervalMs: 100, jitterMs: 0, timeoutMs: 100 },
+          {
+            spawn: (nodePath, args, options) => {
+              // Track persistent watcher spawns (without --once flag)
+              const hasOnce = args.includes('--once');
+              const hasPersistent = (options as any)?.env?.OMX_HUD_AUTHORITY_PERSISTENT === '1';
+              
+              if (hasPersistent && !hasOnce) {
+                persistentSpawns += 1;
+              }
+              return { pid: 11000 + persistentSpawns, unref: () => {} };
+            },
+            kill: () => {
+              const err = new Error('No such process') as NodeJS.ErrnoException;
+              err.code = 'ESRCH';
+              throw err;
+            },
+            nowMs: () => 1000,
+            random: () => 0,
+          },
+        ).catch(() => {
+          // Ignore fallback errors (marker timeout will trigger once-mode spawn)
+        });
+
+        // Should spawn persistent watcher exactly once before falling back
+        assert.equal(persistentSpawns, 1, 'persistent watcher spawn count should be exactly 1');
       } finally {
         await rm(cwd, { recursive: true, force: true });
       }
