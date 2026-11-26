@@ -1074,7 +1074,7 @@ function discoverCandidates(cwd: string, processes: readonly ProcSample[], panes
   return [...byId.values()];
 }
 
-function collectStateFiles(stateDir: string, sessionId: string): ModeStateRecord[] {
+export function collectStateFiles(stateDir: string, sessionId: string): ModeStateRecord[] {
   const records: ModeStateRecord[] = [];
   // Read only session-scoped state, like the HUD reader does (not root compatibility records).
   let names: string[];

@@ -10,6 +10,7 @@ import {
   applyDedupe,
   buildIssueDraft,
   classifyProcess,
+  collectStateFiles,
   computeCpuPercent,
   defaultSupervisionDeps,
   evaluateChecks,
@@ -28,6 +29,7 @@ import {
   triage,
   type CheckResult,
   type Finding,
+  type ModeStateRecord,
   type ProcSample,
   type SessionCandidate,
   type SupervisionDeps,
@@ -292,22 +294,46 @@ describe('review fixes (#4218)', () => {
     assert.equal(result('hud-authority-churn', phantom).status, 'fail');
   });
 
-  it('issue #4222: does not import root state file into session state', () => {
-    const base = snapshot().state;
-    // Session-scoped file: should use it
-    const sessionScoped = snapshot({
-      state: { ...base, modes: [mode('ralplan', { active: true, current_phase: 'draft' })] },
-      hud: { modes: { ralplan: { phase: 'draft' } }, staleAutopilot: false },
-    });
-    assert.equal(result('hud-authority-churn', sessionScoped).status, 'pass');
-    // Root file (not session-scoped): should not be used for the selected session
-    // If only root file exists (no session file), modes should be empty, not imported
-    const onlyRootFile = snapshot({
-      state: { ...base, modes: [] },  // No session-scoped file, only root would have one
-      hud: { modes: { ralplan: { phase: 'draft' } }, staleAutopilot: false },
-    });
-    // HUD shows ralplan but state has no active mode; no mismatch because state doesn't claim it
-    assert.equal(result('hud-authority-churn', onlyRootFile).status, 'fail');  // HUD shows mode without state file
+  it('issue #4222: does not import root state file into session state', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'omx-state-'));
+    try {
+      const sessionId = 'test-session-123';
+      const stateDir = join(root, '.omx', 'state');
+      const sessionDir = join(stateDir, 'sessions', sessionId);
+      
+      // Create both root and session directories
+      await mkdir(join(stateDir, 'sessions'), { recursive: true });
+      await mkdir(sessionDir, { recursive: true });
+      
+      // Write a root state file (should NOT be collected)
+      await writeFile(
+        join(stateDir, 'ralplan-state.json'),
+        JSON.stringify({ active: true, current_phase: 'draft', source: 'root' })
+      );
+      
+      // Write a session-scoped state file (SHOULD be collected)
+      await writeFile(
+        join(sessionDir, 'ultragoal-state.json'),
+        JSON.stringify({ active: true, current_phase: 'draft', source: 'session' })
+      );
+      
+      // Collect state files for this session
+      const collected = collectStateFiles(stateDir, sessionId);
+      
+      // Should have only the session-scoped file, not the root file
+      assert.equal(collected.length, 1, 'should collect exactly one state file');
+      assert.equal(collected[0].mode, 'ultragoal', 'collected mode should be ultragoal (session-scoped)');
+      assert.equal(collected[0].scope, 'session', 'scope should be session');
+      const data = collected[0].data as Record<string, unknown>;
+      assert.equal(data.source, 'session', 'should have session data, not root data');
+      
+      // Verify that if we were still importing root files, the test would catch it
+      // by checking that ralplan (the root file) is NOT present
+      const hasRalplan = collected.some((record) => record.mode === 'ralplan');
+      assert.equal(hasRalplan, false, 'root state file (ralplan) should not be imported');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('stale-omx-root resolves OMX_ROOT to <root>/.omx/state like the runtime', async () => {
