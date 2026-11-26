@@ -132,6 +132,14 @@ const idleMaxPollMs = Math.max(
   pollMs,
   asNumber(argValue('--idle-max-poll-ms', process.env.OMX_NOTIFY_FALLBACK_IDLE_MAX_POLL_MS || '1000'), 1000),
 );
+// Idle backoff ceiling: when idle streak reaches this many consecutive no-ops,
+// back off to this maximum to avoid wasting CPU on repeated no-op ticks.
+const idleBackoffCeilingMs = Math.max(
+  idleMaxPollMs,
+  asNumber(argValue('--idle-backoff-ceiling-ms', process.env.OMX_NOTIFY_FALLBACK_IDLE_BACKOFF_CEILING_MS || '60000'), 60_000),
+);
+// Number of consecutive no-op cycles before switching to slow backoff
+const idleStreakBackoffThreshold = 5;
 // Directory events are primary; this repairs missed events and date-directory changes.
 const rolloutDiscoveryIntervalMs = Math.max(
   pollMs,
@@ -412,13 +420,22 @@ let lastFallbackAutoNudge: FallbackAutoNudgeState = {
 let adaptivePollState: AdaptivePollState = {
   enabled: true,
   base_ms: pollMs,
-  max_ms: idleMaxPollMs,
+  max_ms: idleBackoffCeilingMs,
   current_ms: pollMs,
   idle_streak: 0,
   last_tick_at: null,
   last_activity_at: null,
   last_activity_reason: 'init',
 };
+
+// Cache for active team state to avoid expensive re-reads when idle.
+// The cache is invalidated when activity is detected or after a timeout.
+interface CachedActiveTeamState {
+  result: ActiveTeamResult;
+  cachedAtMs: number;
+}
+let cachedActiveTeamState: CachedActiveTeamState | null = null;
+const activeTeamCacheTtlMs = 5000; // Cache for 5 seconds during idle
 
 function shouldSuppressEventLog(event: Record<string, unknown>): boolean {
   const eventType = safeString(event.type).trim();
@@ -476,7 +493,12 @@ function shouldLogLeaderNudgeTick(reason: string): boolean {
   return reason === 'leader_nudge_checked' || reason === 'leader_nudge_failed';
 }
 
-function nextIdlePollMs(currentMs: number): number {
+function nextIdlePollMs(currentMs: number, idleStreak: number): number {
+  // After idle-streak threshold, use slow exponential backoff to ceiling
+  if (idleStreak >= idleStreakBackoffThreshold) {
+    return Math.min(idleBackoffCeilingMs, Math.max(idleMaxPollMs, currentMs * 1.5));
+  }
+  // Before threshold, use normal exponential backoff up to idleMaxPollMs
   return Math.min(idleMaxPollMs, Math.max(pollMs, currentMs * 2));
 }
 
@@ -487,7 +509,7 @@ function updateAdaptivePollState(summary: CycleActivitySummary): number {
       ...adaptivePollState,
       enabled: true,
       base_ms: pollMs,
-      max_ms: idleMaxPollMs,
+      max_ms: idleBackoffCeilingMs,
       current_ms: pollMs,
       idle_streak: 0,
       last_tick_at: nowIso,
@@ -497,14 +519,15 @@ function updateAdaptivePollState(summary: CycleActivitySummary): number {
     return adaptivePollState.current_ms;
   }
 
-  const nextMs = nextIdlePollMs(adaptivePollState.current_ms);
+  const nextIdleStreak = adaptivePollState.idle_streak + 1;
+  const nextMs = nextIdlePollMs(adaptivePollState.current_ms, nextIdleStreak);
   adaptivePollState = {
     ...adaptivePollState,
     enabled: true,
     base_ms: pollMs,
-    max_ms: idleMaxPollMs,
+    max_ms: idleBackoffCeilingMs,
     current_ms: nextMs,
-    idle_streak: adaptivePollState.idle_streak + 1,
+    idle_streak: nextIdleStreak,
     last_tick_at: nowIso,
     last_activity_reason: summary.reason,
   };
@@ -595,8 +618,8 @@ async function loadPersistedWatcherState(): Promise<void> {
     adaptivePollState = {
       enabled: persistedAdaptivePoll.enabled !== false,
       base_ms: pollMs,
-      max_ms: idleMaxPollMs,
-      current_ms: Math.min(idleMaxPollMs, Math.max(pollMs, asNumber(persistedAdaptivePoll.current_ms as string | number | undefined, pollMs))),
+      max_ms: idleBackoffCeilingMs,
+      current_ms: Math.min(idleBackoffCeilingMs, Math.max(pollMs, asNumber(persistedAdaptivePoll.current_ms as string | number | undefined, pollMs))),
       idle_streak: Math.max(0, Math.trunc(asNumber(persistedAdaptivePoll.idle_streak as string | number | undefined, 0))),
       last_tick_at: safeString(persistedAdaptivePoll.last_tick_at) || null,
       last_activity_at: safeString(persistedAdaptivePoll.last_activity_at) || null,
@@ -680,7 +703,28 @@ async function resolveActiveRalphState(): Promise<ActiveModeResult> {
   return resolveActiveModeState('ralph');
 }
 
-async function resolveActiveTeamState(): Promise<ActiveTeamResult> {
+// Wrapper around resolveActiveTeamState that caches results during idle periods.
+// When idle, repeated re-reads of team state files are expensive. This cache
+// avoids that cost while still responding quickly to activity changes.
+async function resolveActiveTeamStateWithCache(now = Date.now()): Promise<ActiveTeamResult> {
+  // Invalidate cache if activity was detected or cache has expired
+  if (cachedActiveTeamState && (now - cachedActiveTeamState.cachedAtMs) < activeTeamCacheTtlMs) {
+    return cachedActiveTeamState.result;
+  }
+  cachedActiveTeamState = null;
+
+  // Perform the expensive team state resolution
+  const result = await resolveActiveTeamStateUncached();
+  cachedActiveTeamState = { result, cachedAtMs: now };
+  return result;
+}
+
+// Invalidate active team cache when activity is detected
+function invalidateActiveTeamCache(): void {
+  cachedActiveTeamState = null;
+}
+
+async function resolveActiveTeamStateUncached(): Promise<ActiveTeamResult> {
   const candidateDirs: string[] = [];
   let currentSessionId = '';
   let currentSessionIsLive = false;
@@ -1366,7 +1410,7 @@ async function writeState(extra: Record<string, unknown> = {}): Promise<void> {
       ...adaptivePollState,
       enabled: true,
       base_ms: pollMs,
-      max_ms: idleMaxPollMs,
+      max_ms: idleBackoffCeilingMs,
     },
     ...extra,
   };
@@ -1551,7 +1595,7 @@ async function enforceLifecycleGuards(): Promise<boolean> {
       return false;
     }
 
-    const activeTeam = await resolveActiveTeamState();
+    const activeTeam = await resolveActiveTeamStateWithCache();
     if (activeTeam.active) {
       const currentPhase = safeString(activeTeam.state?.current_phase);
       const nextParentGuard: ParentGuardState = {
@@ -2029,7 +2073,7 @@ async function runLeaderNudgeTick(): Promise<boolean> {
     return false;
   }
 
-  const activeTeam = await resolveActiveTeamState();
+  const activeTeam = await resolveActiveTeamStateWithCache();
   if (!activeTeam.active) {
     leaderNudgeRuns += 1;
     lastLeaderNudge = {
@@ -2040,6 +2084,7 @@ async function runLeaderNudgeTick(): Promise<boolean> {
       last_tick_at: startedIso,
       last_error: `inactive_team:${activeTeam.reason}`,
     };
+    // Skip expensive spawns when team is inactive/blocked
     return false;
   }
 
@@ -2098,6 +2143,18 @@ async function runLeaderNudgeTick(): Promise<boolean> {
 
 async function runDispatchDrainTick(): Promise<boolean> {
   const startedIso = new Date().toISOString();
+  // Skip dispatch drain when there's no active team, as it can't succeed anyway
+  const cachedTeam = cachedActiveTeamState?.result;
+  if (cachedTeam && !cachedTeam.active && cachedActiveTeamState && (Date.now() - cachedActiveTeamState.cachedAtMs) < activeTeamCacheTtlMs) {
+    dispatchDrainRuns += 1;
+    lastDispatchDrain = {
+      leader_only: safeString(process.env.OMX_TEAM_WORKER || '').trim() === '',
+      last_tick_at: startedIso,
+      last_result: { processed: 0, skipped: 0, failed: 0, reason: 'no_active_team_cached' },
+      last_error: null,
+    };
+    return false;
+  }
   try {
     const result = await drainPendingTeamDispatch({ cwd, stateDir, logsDir, maxPerTick: dispatchTickMax } as any);
     dispatchDrainRuns += 1;
@@ -2191,6 +2248,10 @@ async function runWatcherCycle(): Promise<number> {
       : ralphActive
         ? { active: true, reason: 'ralph_continue_steer' }
         : { active: false, reason: controlPlaneSummary.reason || lastRalphContinueSteer.last_reason || 'idle' };
+  // Invalidate team state cache on activity to respond quickly to team changes
+  if (summary.active) {
+    invalidateActiveTeamCache();
+  }
   const nextDelayMs = updateAdaptivePollState(summary);
   await writeState({ last_cycle_activity: summary.reason });
   return nextDelayMs;

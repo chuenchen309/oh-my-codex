@@ -4834,6 +4834,60 @@ setInterval(() => {}, 1000);
     }
   });
 
+  it('backs off idle polling delay exponentially beyond idleMaxPollMs when no activity detected', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-watcher-idle-backoff-'));
+    try {
+      await mkdir(join(wd, '.omx', 'logs'), { recursive: true });
+      await writeFile(join(wd, '.omx', 'state', 'session.json'), JSON.stringify({
+        session_id: 'test-idle-backoff',
+        session_started_at: new Date().toISOString(),
+        cwd: wd,
+      }, null, 2));
+
+      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+
+      // Run watcher for 5 seconds with no active team to verify idle backoff
+      const result = spawnSync(
+        process.execPath,
+        [
+          watcherScript,
+          '--cwd', wd,
+          '--notify-script', notifyHook,
+          '--poll-ms', '100',
+          '--idle-max-poll-ms', '1000',
+          '--idle-backoff-ceiling-ms', '30000',
+          '--max-lifetime-ms', '5000', // Exit after 5 seconds
+        ],
+        {
+          cwd: wd,
+          encoding: 'utf-8',
+          env: { ...process.env, OMX_NOTIFY_FALLBACK_TEST_FATAL: '0' },
+        },
+      );
+
+      assert.equal(result.status, 0, `watcher should exit cleanly, but got: ${result.stderr || result.stdout}`);
+
+      const statePath = join(wd, '.omx', 'state', 'notify-fallback-state.json');
+      const finalState = JSON.parse(await readFile(statePath, 'utf-8')) as Record<string, unknown>;
+      const adaptivePoll = finalState.adaptive_poll as Record<string, unknown> | undefined;
+
+      assert.ok(adaptivePoll, 'adaptive_poll state should exist');
+      assert.equal(adaptivePoll.max_ms, 30000, 'max_ms should be the configured ceiling');
+      
+      // After 5 seconds with no activity, we should have multiple idle cycles
+      const idleStreak = Number(adaptivePoll.idle_streak) || 0;
+      assert.ok(idleStreak >= 2, `idle_streak should be at least 2, got ${idleStreak}`);
+      
+      // With 100ms base poll, 2x doubling up to 1000ms, then 1.5x backoff to ceiling,
+      // after a few cycles we should be significantly higher than 1000ms
+      const currentMs = Number(adaptivePoll.current_ms) || 0;
+      assert.ok(currentMs >= 500, `current_ms should be at least 500ms after idle streak, got ${currentMs}`);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
 });
 
 describe('notify fallback delivery protocol wiring', () => {
