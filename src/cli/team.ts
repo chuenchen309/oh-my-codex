@@ -46,6 +46,7 @@ import {
   renderUltragoalCheckpointGuidanceText,
 } from '../team/ultragoal-context.js';
 import { resolveCodexHomeForChildExport, resolveCodexHomeForLaunch } from './codex-home.js';
+import { findGitLayout } from '../utils/git-layout.js';
 
 interface TeamCliOptions {
   verbose?: boolean;
@@ -1415,6 +1416,54 @@ async function renderStartSummary(runtime: TeamRuntime, staffingPlan?: FollowupS
   }
 }
 
+/**
+ * Detects if the task prompt references explicit ticket or issue identifiers.
+ * Examples: "TASK-1", "ISSUE-123", "#456", "GH-789", "Beads#999"
+ */
+function looksLikeExplicitTicketReferences(task: string): boolean {
+  // Common ticket patterns: TASK-1, ISSUE-123, GH-456, #789, project#123
+  const ticketPatterns = [
+    /\b[A-Z]+-\d+\b/,  // TASK-1, ISSUE-123, GH-456
+    /#\d+\b/,          // #123
+    /\b[A-Za-z]+#\d+\b/, // project#123, Beads#456
+  ];
+  return ticketPatterns.some(pattern => pattern.test(task));
+}
+
+/**
+ * Performs preflight checks before starting a team.
+ * Detects if cwd is outside the git repo and task names explicit tickets without DAG handoff.
+ */
+function performTeamPreflightCheck(
+  cwd: string,
+  task: string,
+  allowDagHandoff: boolean,
+): void {
+  const gitLayout = findGitLayout(cwd);
+  const isInsideRepo = gitLayout !== null;
+  const hasExplicitTickets = looksLikeExplicitTicketReferences(task);
+
+  // If CWD is not inside a git repo AND the task names explicit tickets AND DAG handoff is not approved,
+  // this is likely a misconfiguration - fail with a helpful error message
+  if (!isInsideRepo && hasExplicitTickets && !allowDagHandoff) {
+    const cwdDisplay = cwd.startsWith(process.env.HOME || '') 
+      ? `~${cwd.slice((process.env.HOME || '').length)}`
+      : cwd;
+    throw new Error(
+      `Team preflight check failed: cannot launch team with explicit tickets from outside a git repository.\n` +
+      `\nResolved state:\n` +
+      `  cwd: ${cwdDisplay} (not a git repository)\n` +
+      `  task: ${task}\n` +
+      `  decomposition_source: legacy_text (DAG handoff not approved for invocation)\n` +
+      `\nThis suggests you intended to work on specific repository tickets, but are running from outside the repo.\n` +
+      `\nResolution:\n` +
+      `  1. Run omx team from the project directory: cd <project> && omx team ...\n` +
+      `  2. Or remove explicit ticket references and use generic task descriptions.\n` +
+      `  3. Or approve a team launch via rally plan if running from an intentional external context.`
+    );
+  }
+}
+
 export function buildLeaderMonitoringHints(teamName: string): string[] {
   const sanitized = sanitizeTeamName(teamName);
   return [
@@ -1770,6 +1819,7 @@ export async function teamCommand(args: string[], _options: TeamCliOptions = {})
   }
 
   const parsed = parseTeamArgs(teamArgs, cwd);
+  performTeamPreflightCheck(cwd, parsed.task, parsed.allowRepoAwareDagHandoff);
   const executionPlan = buildRepoAwareTeamExecutionPlan({
     task: parsed.task,
     workerCount: parsed.workerCount,

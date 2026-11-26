@@ -3803,6 +3803,31 @@ process.on('SIGTERM', () => process.exit(0));
       () => withoutTeamTestWorkerEnv(() => teamCommand(['ralph', '1:executor', 'issue 742 linked ralph launch'])),
       /Deprecated usage: `omx team ralph \.\.\.` has been removed/,
     );
+
+  });
+  it('requires explicit confirmation when launching team with explicit tickets from outside the repo', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-team-preflight-external-cwd-'));
+    const repoDir = join(wd, 'project');
+    const externalDir = join(wd, 'home');
+    const previousCwd = process.cwd();
+    try {
+      await mkdir(repoDir, { recursive: true });
+      execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+      await writeFile(join(repoDir, 'README.md'), 'test', 'utf-8');
+      execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+      await mkdir(externalDir, { recursive: true });
+      process.chdir(externalDir);
+      await assert.rejects(
+        () => withoutTeamTestWorkerEnv(() => teamCommand(['4:executor', 'Work on tickets TASK-1, TASK-2, TASK-3, and TASK-4; do not take other tickets.'])),
+        /not inside a git repository|explicit tickets|decomposition.*explicit|preflight/i,
+      );
+    } finally {
+      process.chdir(previousCwd);
+      await rm(wd, { recursive: true, force: true });
+    }
   });
 
 });
