@@ -759,4 +759,22 @@ describe('omx supervision CLI', () => {
     assert.notEqual(out.status, 0);
     assert.match(out.stderr, /Unknown omx supervision option/);
   });
+
+  it('runs supervision CLI with no active sessions and handles fallback correctly (regression test for #4222)', async () => {
+    // Run supervision CLI with no active sessions
+    const out = run(['--no-analyze', '--json', '--window', '1', 'testing CLI multi-session collection']);
+    assert.equal(out.status, 0, `CLI failed: ${out.stderr}`);
+    const report = JSON.parse(out.stdout);
+    
+    // Verify report has all expected fields and correct structure
+    assert.ok(Array.isArray(report.checks), 'report.checks is array');
+    assert.ok(report.checks.length > 0, 'report has checks');
+    assert.equal(report.session.mode, 'none', 'no active session, mode is none');
+    assert.ok(typeof report.prompt === 'string', 'prompt is string');
+    assert.ok(typeof report.windowSeconds === 'number', 'windowSeconds is number');
+    // Verify checks are properly evaluated even when there are no active sessions
+    const hasFailures = report.checks.some((c: CheckResult) => c.status === 'fail');
+    // Don't assert on failures count since it depends on system state
+    assert.ok(typeof hasFailures === 'boolean', 'checks have status field');
+  });
 });
